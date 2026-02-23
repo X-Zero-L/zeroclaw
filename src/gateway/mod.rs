@@ -24,6 +24,7 @@ use crate::tools;
 use crate::tools::traits::ToolSpec;
 use crate::util::truncate_with_ellipsis;
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, Query, State},
@@ -1643,6 +1644,7 @@ mod tests {
             tools_registry: Arc::new(Vec::new()),
             cost_tracker: None,
             event_tx: tokio::sync::broadcast::channel(16).0,
+            wati: None,
         };
 
         let response = handle_metrics(State(state)).await.into_response();
@@ -2361,6 +2363,7 @@ mod tests {
             tools_registry: Arc::new(Vec::new()),
             cost_tracker: None,
             event_tx: tokio::sync::broadcast::channel(16).0,
+            wati: None,
         };
 
         let mut headers = HeaderMap::new();

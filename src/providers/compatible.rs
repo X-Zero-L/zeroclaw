@@ -33,6 +33,10 @@ pub struct OpenAiCompatibleProvider {
     /// to the first `user` message, then drop the system messages.
     /// Required for providers that reject `role: system` (e.g. MiniMax).
     merge_system_into_user: bool,
+    /// When true, `base_url` is the exact request URL — no path appending.
+    use_fixed_url: bool,
+    /// When true, skip chat completions and send Responses API format directly.
+    force_responses_api: bool,
 }
 
 /// How the provider expects the API key to be sent.
@@ -146,6 +150,24 @@ impl OpenAiCompatibleProvider {
         )
     }
 
+    /// Create a provider that POSTs directly to the given URL without appending
+    /// any path segments.  When `force_responses` is true the provider sends
+    /// Responses API format instead of Chat Completions format.
+    pub fn new_fixed_url(
+        name: &str,
+        url: &str,
+        credential: Option<&str>,
+        auth_style: AuthStyle,
+        force_responses: bool,
+    ) -> Self {
+        let mut provider = Self::new_with_options(
+            name, url, credential, auth_style, false, false, None, false,
+        );
+        provider.use_fixed_url = true;
+        provider.force_responses_api = force_responses;
+        provider
+    }
+
     fn new_with_options(
         name: &str,
         base_url: &str,
@@ -165,6 +187,8 @@ impl OpenAiCompatibleProvider {
             supports_responses_fallback,
             user_agent: user_agent.map(ToString::to_string),
             merge_system_into_user,
+            use_fixed_url: false,
+            force_responses_api: false,
         }
     }
 
@@ -226,6 +250,9 @@ impl OpenAiCompatibleProvider {
     /// This allows custom providers with non-standard endpoints (e.g., VolcEngine ARK uses
     /// `/api/coding/v3/chat/completions` instead of `/v1/chat/completions`).
     fn chat_completions_url(&self) -> String {
+        if self.use_fixed_url {
+            return self.base_url.clone();
+        }
         let has_full_endpoint = reqwest::Url::parse(&self.base_url)
             .map(|url| {
                 url.path()
@@ -264,6 +291,9 @@ impl OpenAiCompatibleProvider {
 
     /// Build the full URL for responses API, detecting if base_url already includes the path.
     fn responses_url(&self) -> String {
+        if self.use_fixed_url {
+            return self.base_url.clone();
+        }
         if self.path_ends_with("/responses") {
             return self.base_url.clone();
         }
@@ -833,11 +863,13 @@ impl OpenAiCompatibleProvider {
             );
         }
 
+        let use_stream = self.force_responses_api;
+
         let request = ResponsesRequest {
             model: model.to_string(),
             input,
             instructions,
-            stream: Some(false),
+            stream: Some(use_stream),
         };
 
         let url = self.responses_url();
@@ -852,11 +884,71 @@ impl OpenAiCompatibleProvider {
             anyhow::bail!("{} Responses API error: {error}", self.name);
         }
 
+        if use_stream {
+            return self.collect_responses_stream(response).await;
+        }
+
         let body = response.text().await?;
         let responses = parse_responses_response_body(&self.name, &body)?;
 
         extract_responses_text(responses)
             .ok_or_else(|| anyhow::anyhow!("No response from {} Responses API", self.name))
+    }
+
+    /// Collect text from a Responses API SSE stream.
+    ///
+    /// Reads `data:` lines and extracts `delta` from events whose `type` is
+    /// `"response.output_text.delta"`.
+    async fn collect_responses_stream(
+        &self,
+        response: reqwest::Response,
+    ) -> anyhow::Result<String> {
+        let mut collected = String::new();
+        let mut buffer = String::new();
+
+        let mut stream = response.bytes_stream();
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(newline_pos) = buffer.find('\n') {
+                let line = buffer[..newline_pos].trim().to_string();
+                buffer = buffer[newline_pos + 1..].to_string();
+
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+
+                // Skip event-type lines (e.g. "event: response.output_text.delta")
+                if line.starts_with("event:") {
+                    continue;
+                }
+
+                if let Some(data) = line.strip_prefix("data:") {
+                    let data = data.trim();
+                    if data == "[DONE]" {
+                        break;
+                    }
+                    // Extract delta text from response.output_text.delta events
+                    if let Ok(obj) = serde_json::from_str::<serde_json::Value>(data) {
+                        if obj.get("type").and_then(|t| t.as_str())
+                            == Some("response.output_text.delta")
+                        {
+                            if let Some(delta) = obj.get("delta").and_then(|d| d.as_str()) {
+                                collected.push_str(delta);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if collected.is_empty() {
+            anyhow::bail!("No response from {} Responses API stream", self.name);
+        }
+
+        Ok(collected)
     }
 
     fn convert_tool_specs(
@@ -1098,6 +1190,15 @@ impl Provider for OpenAiCompatibleProvider {
             )
         })?;
 
+        if self.force_responses_api {
+            let mut msgs = Vec::new();
+            if let Some(sys) = system_prompt {
+                msgs.push(ChatMessage::system(sys));
+            }
+            msgs.push(ChatMessage::user(message));
+            return self.chat_via_responses(credential, &msgs, model).await;
+        }
+
         let mut messages = Vec::new();
 
         if self.merge_system_into_user {
@@ -1227,6 +1328,10 @@ impl Provider for OpenAiCompatibleProvider {
             )
         })?;
 
+        if self.force_responses_api {
+            return self.chat_via_responses(credential, messages, model).await;
+        }
+
         let effective_messages = if self.merge_system_into_user {
             Self::flatten_system_messages(messages)
         } else {
@@ -1332,6 +1437,21 @@ impl Provider for OpenAiCompatibleProvider {
                 self.name
             )
         })?;
+
+        if self.force_responses_api {
+            // Tools are not natively supported via Responses API; use prompt-guided fallback.
+            let fallback_messages =
+                Self::with_prompt_guided_tool_instructions(messages, None);
+            return self
+                .chat_via_responses(credential, &fallback_messages, model)
+                .await
+                .map(|text| ProviderChatResponse {
+                    text: Some(text),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                });
+        }
 
         let effective_messages = if self.merge_system_into_user {
             Self::flatten_system_messages(messages)
@@ -1440,6 +1560,20 @@ impl Provider for OpenAiCompatibleProvider {
                 self.name
             )
         })?;
+
+        if self.force_responses_api {
+            let fallback_messages =
+                Self::with_prompt_guided_tool_instructions(request.messages, request.tools);
+            return self
+                .chat_via_responses(credential, &fallback_messages, model)
+                .await
+                .map(|text| ProviderChatResponse {
+                    text: Some(text),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                });
+        }
 
         let tools = Self::convert_tool_specs(request.tools);
         let effective_messages = if self.merge_system_into_user {
@@ -1552,7 +1686,7 @@ impl Provider for OpenAiCompatibleProvider {
     }
 
     fn supports_streaming(&self) -> bool {
-        true
+        !self.force_responses_api
     }
 
     fn stream_chat_with_system(
@@ -1661,10 +1795,14 @@ impl Provider for OpenAiCompatibleProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         if let Some(credential) = self.credential.as_ref() {
-            // Hit the chat completions URL with a GET to establish the connection pool.
+            // Hit the endpoint URL with a GET to establish the connection pool.
             // The server will likely return 405 Method Not Allowed, which is fine -
             // the goal is TLS handshake and HTTP/2 negotiation.
-            let url = self.chat_completions_url();
+            let url = if self.force_responses_api {
+                self.responses_url()
+            } else {
+                self.chat_completions_url()
+            };
             let _ = self
                 .apply_auth_header(self.http_client().get(&url), credential)
                 .send()
@@ -2773,5 +2911,54 @@ mod tests {
             "reasoning_content should be present when Some"
         );
         assert!(json.contains("thinking..."));
+    }
+
+    // ----------------------------------------------------------
+    // Fixed-URL provider tests (custom-chat / custom-responses)
+    // ----------------------------------------------------------
+
+    #[test]
+    fn fixed_url_chat_completions_url_no_appending() {
+        let p = OpenAiCompatibleProvider::new_fixed_url(
+            "Custom (chat)",
+            "https://ccr.example.com/openai",
+            Some("key"),
+            AuthStyle::Bearer,
+            false,
+        );
+        assert_eq!(p.chat_completions_url(), "https://ccr.example.com/openai");
+    }
+
+    #[test]
+    fn fixed_url_responses_url_no_appending() {
+        let p = OpenAiCompatibleProvider::new_fixed_url(
+            "Custom (responses)",
+            "https://ccr.example.com/openai",
+            Some("key"),
+            AuthStyle::Bearer,
+            true,
+        );
+        assert_eq!(p.responses_url(), "https://ccr.example.com/openai");
+    }
+
+    #[test]
+    fn force_responses_disables_streaming() {
+        let chat_provider = OpenAiCompatibleProvider::new_fixed_url(
+            "Custom (chat)",
+            "https://example.com/api",
+            Some("key"),
+            AuthStyle::Bearer,
+            false,
+        );
+        assert!(chat_provider.supports_streaming());
+
+        let responses_provider = OpenAiCompatibleProvider::new_fixed_url(
+            "Custom (responses)",
+            "https://example.com/api",
+            Some("key"),
+            AuthStyle::Bearer,
+            true,
+        );
+        assert!(!responses_provider.supports_streaming());
     }
 }

@@ -472,3 +472,69 @@ fn factory_anthropic_custom_endpoint_resolves() {
         None,
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Fixed-URL custom provider tests (custom-chat / custom-responses)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn factory_custom_chat_endpoint_resolves() {
+    assert_provider_ok(
+        "custom-chat:https://ccr.example.com/openai",
+        Some("test-key"),
+        None,
+    );
+}
+
+#[test]
+fn factory_custom_responses_endpoint_resolves() {
+    assert_provider_ok(
+        "custom-responses:https://ccr.example.com/openai",
+        Some("test-key"),
+        None,
+    );
+}
+
+#[test]
+fn factory_custom_chat_http_resolves() {
+    assert_provider_ok(
+        "custom-chat:http://localhost:8080/v1/chat",
+        None,
+        None,
+    );
+}
+
+#[test]
+fn factory_custom_responses_http_resolves() {
+    assert_provider_ok(
+        "custom-responses:http://localhost:8080/api",
+        None,
+        None,
+    );
+}
+
+#[test]
+fn factory_custom_chat_empty_url_rejected() {
+    let result = create_provider_with_url("custom-chat:", None, None);
+    assert!(result.is_err(), "empty custom-chat URL should be rejected");
+}
+
+#[test]
+fn factory_custom_responses_empty_url_rejected() {
+    let result = create_provider_with_url("custom-responses:", None, None);
+    assert!(
+        result.is_err(),
+        "empty custom-responses URL should be rejected"
+    );
+}
+
+#[test]
+fn factory_custom_chat_ftp_url_rejected() {
+    let result = create_provider_with_url("custom-chat:ftp://example.com", None, None);
+    assert!(result.is_err(), "ftp scheme should be rejected");
+    let err_msg = result.err().unwrap().to_string();
+    assert!(
+        err_msg.contains("http://") || err_msg.contains("https://"),
+        "error should mention valid schemes: {err_msg}"
+    );
+}

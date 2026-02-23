@@ -1194,6 +1194,39 @@ fn create_provider_with_url_and_options(
             key,
         ))),
 
+        // ── Fixed-URL custom providers ─────────────────────
+        // Format: "custom-chat:URL" — POST chat completions to exact URL (no path appending)
+        name if name.starts_with("custom-chat:") => {
+            let url = parse_custom_provider_url(
+                name.strip_prefix("custom-chat:").unwrap_or(""),
+                "Custom chat provider",
+                "custom-chat:https://your-proxy.com/endpoint",
+            )?;
+            Ok(Box::new(OpenAiCompatibleProvider::new_fixed_url(
+                "Custom (chat)",
+                &url,
+                key,
+                AuthStyle::Bearer,
+                false,
+            )))
+        }
+
+        // Format: "custom-responses:URL" — POST Responses API format to exact URL (no path appending)
+        name if name.starts_with("custom-responses:") => {
+            let url = parse_custom_provider_url(
+                name.strip_prefix("custom-responses:").unwrap_or(""),
+                "Custom responses provider",
+                "custom-responses:https://your-proxy.com/endpoint",
+            )?;
+            Ok(Box::new(OpenAiCompatibleProvider::new_fixed_url(
+                "Custom (responses)",
+                &url,
+                key,
+                AuthStyle::Bearer,
+                true,
+            )))
+        }
+
         // ── Bring Your Own Provider (custom URL) ───────────
         // Format: "custom:https://your-api.com" or "custom:http://localhost:1234"
         name if name.starts_with("custom:") => {
@@ -1227,7 +1260,8 @@ fn create_provider_with_url_and_options(
         _ => anyhow::bail!(
             "Unknown provider: {name}. Check README for supported providers or run `zeroclaw onboard --interactive` to reconfigure.\n\
              Tip: Use \"custom:https://your-api.com\" for OpenAI-compatible endpoints.\n\
-             Tip: Use \"anthropic-custom:https://your-api.com\" for Anthropic-compatible endpoints."
+             Tip: Use \"anthropic-custom:https://your-api.com\" for Anthropic-compatible endpoints.\n\
+             Tip: Use \"custom-chat:URL\" or \"custom-responses:URL\" for fixed-URL endpoints."
         ),
     }
 }
@@ -1239,7 +1273,11 @@ fn create_provider_with_url_and_options(
 /// with `custom:` or `anthropic-custom:` are left untouched because the colon
 /// is part of the URL scheme.
 fn parse_provider_profile(s: &str) -> (&str, Option<&str>) {
-    if s.starts_with("custom:") || s.starts_with("anthropic-custom:") {
+    if s.starts_with("custom:")
+        || s.starts_with("anthropic-custom:")
+        || s.starts_with("custom-chat:")
+        || s.starts_with("custom-responses:")
+    {
         return (s, None);
     }
     match s.split_once(':') {
@@ -2823,6 +2861,71 @@ mod tests {
         let (name, profile) = parse_provider_profile("provider:profile:extra");
         assert_eq!(name, "provider");
         assert_eq!(profile, Some("profile:extra"));
+    }
+
+    #[test]
+    fn parse_provider_profile_custom_chat_not_split() {
+        let input = "custom-chat:https://proxy.example.com/openai";
+        let (name, profile) = parse_provider_profile(input);
+        assert_eq!(name, input);
+        assert_eq!(profile, None);
+    }
+
+    #[test]
+    fn parse_provider_profile_custom_responses_not_split() {
+        let input = "custom-responses:https://proxy.example.com/openai";
+        let (name, profile) = parse_provider_profile(input);
+        assert_eq!(name, input);
+        assert_eq!(profile, None);
+    }
+
+    // --- factory: custom-chat / custom-responses ---
+
+    #[test]
+    fn factory_custom_chat_resolves() {
+        let _guard = env_lock();
+        let result = create_provider_with_url(
+            "custom-chat:https://example.com/api",
+            Some("test-key"),
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "custom-chat provider should resolve: {}",
+            result.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn factory_custom_responses_resolves() {
+        let _guard = env_lock();
+        let result = create_provider_with_url(
+            "custom-responses:https://example.com/api",
+            Some("test-key"),
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "custom-responses provider should resolve: {}",
+            result.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn factory_custom_chat_empty_url_errors() {
+        let _guard = env_lock();
+        let result = create_provider_with_url("custom-chat:", None, None);
+        assert!(result.is_err(), "empty custom-chat URL should be rejected");
+    }
+
+    #[test]
+    fn factory_custom_responses_invalid_url_errors() {
+        let _guard = env_lock();
+        let result = create_provider_with_url("custom-responses:not-a-url", None, None);
+        assert!(
+            result.is_err(),
+            "invalid custom-responses URL should be rejected"
+        );
     }
 
     // --- resilient fallback with profile syntax ---
